@@ -36,6 +36,7 @@ contract CometConfiguration {
 
         AssetConfig[] assetConfigs;                 // slot 11: 32 bytes
         address liquidationModule;                  // slot 12: 20 bytes
+        address assetListRegistry;                  // slot 13: 20 bytes
     }
 
     struct AssetConfig {

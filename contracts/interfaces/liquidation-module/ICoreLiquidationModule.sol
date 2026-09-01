@@ -25,6 +25,6 @@ interface ICoreLiquidationModule is ICoreLiquidationModuleErrors {
 
     function seizurePlan(address account) external view returns (Seizure[] memory plan);
 
-    function initiateModule(uint64 _baseScale) external;
+    function initiateModule() external;
     function setAssetList(address _assetList, uint8 _numAssets, address _baseToken) external;
 }

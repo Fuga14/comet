@@ -4,9 +4,7 @@ pragma solidity 0.8.15;
 import "./CometMainInterface.sol";
 import "./IERC20NonStandard.sol";
 import "./IPriceFeed.sol";
-import "./IAssetListFactory.sol";
-import "./IAssetListFactoryHolder.sol";
-import "./IAssetList.sol";
+import "./asset-list/AssetListBase.sol";
 
 import { ICoreLiquidationModule } from "./interfaces/liquidation-module/ICoreLiquidationModule.sol";
 
@@ -15,7 +13,7 @@ import { ICoreLiquidationModule } from "./interfaces/liquidation-module/ICoreLiq
  * @notice An efficient monolithic money market protocol
  * @author Compound
  */
-contract CometWithExtendedAssetList is CometMainInterface {
+contract CometWithExtendedAssetList is AssetListBase {
     /** General configuration constants **/
 
     /// @notice The admin of the protocol
@@ -23,12 +21,6 @@ contract CometWithExtendedAssetList is CometMainInterface {
 
     /// @notice The account which may trigger pauses
     address public override immutable pauseGuardian;
-
-    /// @notice The address of the base token contract
-    address public override immutable baseToken;
-
-    /// @notice The address of the price feed for the base token
-    address public override immutable baseTokenPriceFeed;
 
     /// @notice The address of the extension contract delegate
     address public override immutable extensionDelegate;
@@ -69,10 +61,6 @@ contract CometWithExtendedAssetList is CometMainInterface {
     /// @dev uint64
     uint public override immutable storeFrontPriceFactor;
 
-    /// @notice The scale for base token (must be less than 18 decimals)
-    /// @dev uint64
-    uint public override immutable baseScale;
-
     /// @notice The scale for reward tracking
     /// @dev uint64
     uint public override immutable trackingIndexScale;
@@ -96,22 +84,11 @@ contract CometWithExtendedAssetList is CometMainInterface {
     /// @notice The minimum base token reserves which must be held before collateral is hodled
     uint public override immutable targetReserves;
 
-    /// @notice The number of decimals for wrapped base token
-    uint8 public override immutable decimals;
-
-    /// @notice The number of assets this contract actually supports
-    uint8 public override immutable numAssets;
-
     /// @notice Factor to divide by when accruing rewards in order to preserve 6 decimals (i.e. baseScale / 1e6)
     uint internal immutable accrualDescaleFactor;
     
-    /// @notice The address of the asset list
-    address immutable public override assetList;
-
     /// @notice The address od the module with absorb, partial liquidation and liquidation logic
     address immutable public override liquidationModule;
-
-    uint8 internal constant MAX_ASSETS_FOR_ASSET_LIST = 24;
 
     /// @dev The protocol only supports 200% utilization on which borrows are allowed
     /// It keeps healthy state of the market, with no over-utilization leading to illiquidity,
@@ -122,29 +99,21 @@ contract CometWithExtendedAssetList is CometMainInterface {
      * @notice Construct a new protocol instance
      * @param config The mapping of initial/constant parameters
      **/
-    constructor(Configuration memory config) {
-        // Sanity checks
-        uint8 decimals_ = IERC20NonStandard(config.baseToken).decimals();
-        if (decimals_ > MAX_BASE_DECIMALS) revert BadDecimals();
-        uint64 baseScale_ = uint64(10 ** decimals_);
-        if (baseScale_ < BASE_ACCRUAL_SCALE) revert BadDecimals();
+    constructor(Configuration memory config) AssetListBase(config.assetListRegistry) {
+        // Sanity checks (the base asset and the asset configs are checked by the registry)
+        // The registry is authoritative for the base asset; fail loudly if the market config disagrees.
+        if (config.baseToken != baseToken) revert BadAsset();
         if (config.storeFrontPriceFactor > FACTOR_SCALE) revert BadDiscount();
-        if (config.assetConfigs.length > MAX_ASSETS_FOR_ASSET_LIST) revert TooManyAssets();
         if (config.baseMinForRewards == 0) revert BadMinimum();
-        if (IPriceFeed(config.baseTokenPriceFeed).decimals() != PRICE_FEED_DECIMALS) revert BadDecimals();
         if (config.liquidationModule == address(0)) revert ZeroAddress();
 
         // Copy configuration
         unchecked {
             governor = config.governor;
             pauseGuardian = config.pauseGuardian;
-            baseToken = config.baseToken;
-            baseTokenPriceFeed = config.baseTokenPriceFeed;
             extensionDelegate = config.extensionDelegate;
             liquidationModule = config.liquidationModule;
             storeFrontPriceFactor = config.storeFrontPriceFactor;
-            decimals = decimals_;
-            baseScale = baseScale_;
             trackingIndexScale = config.trackingIndexScale;
             accrualDescaleFactor = baseScale / BASE_ACCRUAL_SCALE;
             baseMinForRewards = config.baseMinForRewards;
@@ -166,11 +135,12 @@ contract CometWithExtendedAssetList is CometMainInterface {
             borrowPerSecondInterestRateBase = config.borrowPerYearInterestRateBase / SECONDS_PER_YEAR;
         }
 
-        // Set asset info
-        numAssets = uint8(config.assetConfigs.length);
-
-        assetList = IAssetListFactory(IAssetListFactoryHolder(extensionDelegate).assetListFactory()).createAssetList(config.assetConfigs);
-        ICoreLiquidationModule(liquidationModule).setAssetList(assetList, numAssets, baseToken);
+        // Comet and the module read the same registry, so a collateral update is seen by both at once.
+        ICoreLiquidationModule(liquidationModule).setAssetList(
+            config.assetListRegistry,
+            _numAssets(_assetsPointer()),
+            baseToken
+        );
     }
 
     /**
@@ -227,30 +197,7 @@ contract CometWithExtendedAssetList is CometMainInterface {
         // trackingSupplyIndex = 0;
         // trackingBorrowIndex = 0;
 
-        ICoreLiquidationModule(liquidationModule).initiateModule(uint64(baseScale));
-    }
-
-    /**
-     * @notice Get the i-th asset info, according to the order they were passed in originally
-     * @param i The index of the asset info to get
-     * @return The asset info object
-     */
-    function getAssetInfo(uint8 i) override public view returns (AssetInfo memory) {
-        return IAssetList(assetList).getAssetInfo(i);
-    }
-
-    /**
-     * @dev Determine index of asset that matches given address
-     */
-    function getAssetInfoByAddress(address asset) override public view returns (AssetInfo memory) {
-        for (uint8 i = 0; i < numAssets; ) {
-            AssetInfo memory assetInfo = getAssetInfo(i);
-            if (assetInfo.asset == asset) {
-                return assetInfo;
-            }
-            unchecked { i++; }
-        }
-        revert BadAsset();
+        ICoreLiquidationModule(liquidationModule).initiateModule();
     }
 
     /**
@@ -379,17 +326,6 @@ contract CometWithExtendedAssetList is CometMainInterface {
     }
 
     /**
-     * @notice Get the current price from a feed
-     * @param priceFeed The address of a price feed
-     * @return The price, scaled by `PRICE_SCALE`
-     */
-    function getPrice(address priceFeed) override public view returns (uint256) {
-        (, int price, , , ) = IPriceFeed(priceFeed).latestRoundData();
-        if (price <= 0) revert BadPrice();
-        return uint256(price);
-    }
-
-    /**
      * @notice Gets the total balance of protocol collateral reserves for an asset
      * @dev Note: Reverts if collateral reserves are somehow negative, which should not be possible
      * @param asset The collateral asset
@@ -421,7 +357,7 @@ contract CometWithExtendedAssetList is CometMainInterface {
 
         int256 debt = signedMulPrice(
             presentValue(principal),
-            getPrice(baseTokenPriceFeed),
+            getPrice(baseTokenPriceFeed()),
             uint64(baseScale)
         );
 
@@ -1191,7 +1127,7 @@ contract CometWithExtendedAssetList is CometMainInterface {
             assetPriceDiscounted = mulFactor(assetPriceDiscounted, FACTOR_SCALE - discountFactor);
         }
 
-        uint256 basePrice = getPrice(baseTokenPriceFeed);
+        uint256 basePrice = getPrice(baseTokenPriceFeed());
         // # of collateral assets
         // = (TotalValueOfBaseAmount / DiscountedPriceOfCollateralAsset) * assetScale
         // = ((basePrice * baseAmount / baseScale) / assetPriceDiscounted) * assetScale
@@ -1330,7 +1266,7 @@ contract CometWithExtendedAssetList is CometMainInterface {
     ///      itself rather than by the module. Whoever watches the market sees every seizure on one address,
     ///      no matter which route produced it.
     function _updateCollateral(address absorber, address account, uint8 index, uint128 seizedAmount, uint256 usdValue) internal returns (address) {
-        AssetInfo memory collateralInfo = IAssetList(assetList).getAssetInfo(index);
+        AssetInfo memory collateralInfo = _readAsset(_assetsPointer(), index);
         uint128 initialUserBalance = userCollateral[account][collateralInfo.asset].balance;
 
         userCollateral[account][collateralInfo.asset].balance -= seizedAmount;
@@ -1376,9 +1312,13 @@ contract CometWithExtendedAssetList is CometMainInterface {
         uint256 newAmount;
         AssetInfo memory asset;
 
-        for (uint8 i; i < numAssets; ++i) {
+        // One call to the registry for the whole check, then every asset is decoded locally.
+        address pointer = _assetsPointer();
+        uint8 numAssets_ = _numAssets(pointer);
+
+        for (uint8 i; i < numAssets_; ++i) {
             if (isInAsset(assetsIn, i, _reserved)) {
-                asset = getAssetInfo(i);
+                asset = _readAsset(pointer, i);
                 
                 // Block ALL borrow-side actions when the borrower still holds deactivated collateral.
                 // This revert is intentionally broad: it prevents borrowing, withdrawing other

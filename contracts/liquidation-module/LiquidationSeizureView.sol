@@ -3,7 +3,7 @@ pragma solidity =0.8.15;
 
 import { ICometData } from "../interfaces/ICometData.sol";
 import { ICometInterface } from "../interfaces/ICometInterface.sol";
-import { IAssetList } from "../IAssetList.sol";
+import { IAssetListRegistry } from "../interfaces/asset-list/IAssetListRegistry.sol";
 import { ICoreLiquidationModule } from "../interfaces/liquidation-module/ICoreLiquidationModule.sol";
 import { ILiquidationModuleView } from "../interfaces/liquidation-module/ILiquidationModuleView.sol";
 
@@ -32,9 +32,7 @@ contract LiquidationSeizureView is SeizureCalculations {
 
         MODULE = m;
         comet = ICometInterface(m.comet());
-        assetList = IAssetList(m.assetList());
-        baseScale = m.baseScale();
-        numAssets = m.numAssets();
+        assetList = IAssetListRegistry(m.assetList());
     }
 
     /**

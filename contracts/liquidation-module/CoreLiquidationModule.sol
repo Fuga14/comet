@@ -6,7 +6,7 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/security/ReentrancyGuar
 
 import { ICometInterface, ICometData } from "../interfaces/ICometInterface.sol";
 import { ICometLiquidationInterface } from "../interfaces/ICometLiquidationInterface.sol";
-import { IAssetList } from "../IAssetList.sol";
+import { IAssetListRegistry } from "../interfaces/asset-list/IAssetListRegistry.sol";
 
 import { LiquidationAccessControl } from "./LiquidationAccessControl.sol";
 import { SeizureCalculations } from "./SeizureCalculations.sol";
@@ -54,13 +54,20 @@ abstract contract CoreLiquidationModule is ICoreLiquidationModule, LiquidationAc
     function setAssetList(address _assetList, uint8 _numAssets, address _baseToken) virtual public {
         /// @dev values are set during the Comet implementation deployment
         ///      or via update by the same Comet (thus address of the comet is already set via constructor)
-        if (address(assetList) != address(0) || address(baseToken) != address(0)) revert AlreadySet();
-
         if (_assetList == address(0) || _baseToken == address(0)) revert ZeroAddress();
         if (_numAssets == 0) revert InvalidNumAssets();
 
-        assetList = IAssetList(_assetList);
-        numAssets = _numAssets;
+        // The registry address is stable across Comet implementations, so redeploying Comet against
+        // the same module is a no-op here rather than a revert. Any actual change is still rejected.
+        if (address(assetList) != address(0) || address(baseToken) != address(0)) {
+            if (address(assetList) != _assetList || address(baseToken) != _baseToken) revert AlreadySet();
+            return;
+        }
+
+        // The registry is authoritative for the base asset; the argument is only cross-checked.
+        if (IAssetListRegistry(_assetList).baseToken() != _baseToken) revert ZeroAddress();
+
+        assetList = IAssetListRegistry(_assetList);
         baseToken = IERC20(_baseToken);
     }
 
@@ -69,13 +76,12 @@ abstract contract CoreLiquidationModule is ICoreLiquidationModule, LiquidationAc
      *         It is safe to assume that only comet will initiate the method, as otherwise Comet update proposal will revert
      *         in case if this method is called before proposal.
      */
-    function initiateModule(uint64 _baseScale) virtual public {
+    function initiateModule() virtual public {
         /// @dev values are either set during Comet first deployment (comet is not set)
         ///      or via update by the same Comet (thus address of the comet is already set via constructor)
         if (address(comet) != address(0)) revert AlreadySet();
 
         comet = ICometInterface(msg.sender);
-        baseScale = _baseScale;
     }
 
     /**
@@ -151,11 +157,11 @@ abstract contract CoreLiquidationModule is ICoreLiquidationModule, LiquidationAc
 
         int256 debt = signedMulPrice(
             comet.presentValue(accountUser.principal),
-            getPrice(comet.baseTokenPriceFeed()),
-            baseScale
+            getPrice(assetList.baseTokenPriceFeed()),
+            assetList.baseScale()
         );
 
-        (uint256 liquidity, ) = _getLiquidity(accountUser, account, true, new uint256[](0));
+        (uint256 liquidity, ) = _getLiquidity(accountUser, account, true, new uint256[](0), _assetsPointer());
         return debt + int256(liquidity) < 0;
     }
 

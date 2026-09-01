@@ -32,7 +32,6 @@ contract LiquidationModuleForComet is LiquidationModule {
     ) LiquidationModule(dexAdapter_, multisig_, executors_, pausers_, incentiveBps_) {
         if (comet_ == address(0)) revert ZeroAddress();
         comet = ICometInterface(comet_);
-        baseScale = uint64(ICometInterface(comet_).baseScale());
 
         dexAdapter.initiateAdapter(comet_);
     }

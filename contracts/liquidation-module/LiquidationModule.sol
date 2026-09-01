@@ -59,9 +59,12 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
      *         in case if this method is called before proposal.
      */
     function setAssetList(address _assetList, uint8 _numAssets, address _baseToken) override public {
+        bool firstBinding = address(assetList) == address(0);
+
         super.setAssetList(_assetList, _numAssets, _baseToken);
 
-        dexAdapter.setAssetList(_assetList, _numAssets, _baseToken);
+        // Re-binding the same registry (a Comet implementation redeploy) must not re-run adapter setup.
+        if (firstBinding) dexAdapter.setAssetList(_assetList, _numAssets, _baseToken);
     }
 
 
@@ -70,9 +73,9 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
      *         It is safe to assume that only comet will initiate the method, as otherwise Comet update proposal will revert
      *         in case if this method is called before proposal.
      */
-    function initiateModule(uint64 _baseScale) override public {
+    function initiateModule() override public {
         /// @dev is supposed to be called from Comet only
-        super.initiateModule(_baseScale);
+        super.initiateModule();
         dexAdapter.initiateAdapter(msg.sender);
     }
 
@@ -128,7 +131,7 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
 
         uint256 baseBefore = baseToken.balanceOf(address(this));
         uint256 unswappedSeizedValue;
-        uint256 basePrice = getPrice(comet.baseTokenPriceFeed());
+        uint256 basePrice = getPrice(assetList.baseTokenPriceFeed());
 
         for (uint8 i; i < plan.length; ++i) {
             if (plan[i].seizedAmount == 0) continue;
@@ -161,7 +164,7 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
 
         uint256 baseReceived = baseToken.balanceOf(address(this)) - baseBefore;
         // Convert the swept collateral's value to base.
-        uint256 unswappedBaseAmount = divPrice(unswappedSeizedValue, basePrice, baseScale);
+        uint256 unswappedBaseAmount = divPrice(unswappedSeizedValue, basePrice, baseScale());
         uint256 baseRequired = basePaidOut > unswappedBaseAmount ? basePaidOut - unswappedBaseAmount : 0;
 
         /// baseReceived: actually received amount of base asset after all swaps and after slippage checks
