@@ -295,6 +295,7 @@ contract AssetList {
         uint128 supplyCap = uint128(((word_b >> 168) & type(uint64).max) * scale);
 
         return ICometData.AssetInfo({
+            price: 0,
             offset: i,
             asset: asset,
             priceFeed: priceFeed,

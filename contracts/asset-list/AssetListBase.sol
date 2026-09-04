@@ -98,9 +98,7 @@ abstract contract AssetListBase is CometMainInterface, AssetListDecoder {
      * @return The price, scaled by `PRICE_SCALE`
      */
     function getPrice(address priceFeed) override public view returns (uint256) {
-        (, int price, , , ) = IPriceFeed(priceFeed).latestRoundData();
-        if (price <= 0) revert BadPrice();
-        return uint256(price);
+        return _getPrice(priceFeed);
     }
 
     /**

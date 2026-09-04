@@ -78,22 +78,24 @@ An abstract contract with no storage and no immutables. It knows how to turn a p
 | Function | Purpose |
 |---|---|
 | `_numAssets(pointer)` | List length, derived from `extcodesize` |
-| `_readAsset(pointer, i)` | One asset |
+| `_readAsset(pointer, i)` | One asset, unpriced |
+| `_readAsset(pointer, i, mode)` | One asset, priced if it counts for that mode |
 | `_readAssets(pointer)` | The whole list in a single copy |
 | `_findAsset(pointer, asset)` | Lookup by address — one copy, then a memory scan |
 | `_unpackAsset(i, a, b)` | The bit layout itself |
+| `_getPrice(feed)` | The one definition of how the protocol prices an asset |
 
 Because it holds no state, it can be inherited anywhere. Comet inherits it. The liquidation module inherits it. Neither pays a storage slot for the privilege, and there is exactly one copy of the bit layout in the repository.
 
 ### `AssetListRegistry` — the data, at a stable address
 
-A standalone contract with two storage slots: `governor` and `assetsPointer`. The list itself is **not** in storage. It is written into the runtime bytecode of a small data contract (the SSTORE2 pattern), and only that contract's address is stored.
+A standalone contract that owns the market's asset configuration — the collateral list and the base asset both. `baseToken`, `baseScale` and `decimals` are immutables (positions are denominated in the base asset, so they can never change); `baseTokenPriceFeed` is storage, replaceable by the governor, so a deprecated feed can be migrated without redeploying anything. The collateral list itself is **not** in storage. It is written into the runtime bytecode of a small data contract (the SSTORE2 pattern), and only that contract's address is stored.
 
 An update deploys a new data contract and rewrites the pointer. The registry's own address never changes, so everything pointing at it keeps working.
 
 ### `AssetListBase` — Comet's view of it
 
-An abstract contract Comet inherits. It holds the market's base-asset configuration as immutables — `baseToken`, `baseTokenPriceFeed`, `baseScale`, `decimals` — plus `getPrice`, plus the registry's address, also as an immutable. It implements `getAssetInfo`, `getAssetInfoByAddress` and `numAssets` on top of the decoder.
+An abstract contract Comet inherits. Its constructor takes only the registry address and copies `baseToken`, `baseScale` and `decimals` out of it into immutables — the registry stays the single source of truth, and Comet pays nothing to read them. `baseTokenPriceFeed()` is a read from the registry rather than an immutable, because the feed is replaceable. It also carries `getPrice` and implements `getAssetInfo`, `getAssetInfoByAddress` and `numAssets` on top of the decoder.
 
 It declares **no storage**. That is deliberate: Comet's storage layout is shared with `CometExt` through `delegatecall`, and adding a slot on one side only would silently corrupt the other. Verified with `forge inspect`:
 
@@ -110,7 +112,7 @@ Because the registry address is an immutable, it lives in the implementation's c
 ```mermaid
 flowchart LR
     Comet[Comet] -->|assetsPointer| Registry[AssetListRegistry]
-    Module[Liquidation Module] -->|assetsPointer| Registry
+    Module[Liquidation Module] -->|getMarketInfo| Registry
     Registry -.->|address of| Blob[(Data contract<br/>packed list in bytecode)]
     Comet -->|EXTCODECOPY + local decode| Blob
     Module -->|EXTCODECOPY + local decode| Blob
@@ -170,11 +172,11 @@ Declarations, in order:
 | Contract | Kind | State |
 |---|---|---|
 | `asset-list/AssetListDecoder` | `abstract` | none |
-| `asset-list/AssetListRegistry` | concrete, standalone | `governor`, `assetsPointer` |
+| `asset-list/AssetListRegistry` | concrete, standalone | `governor`, `assetsPointer`, `baseTokenPriceFeed` (+ base token immutables) |
 | `asset-list/AssetListBase` | `abstract`, inherited by Comet | none (immutables only) |
 | `interfaces/asset-list/IAssetListRegistryErrors` | `interface` | errors |
 | `interfaces/asset-list/IAssetListRegistryEvents` | `interface` | events |
-| `interfaces/asset-list/IAssetListRegistry` | `interface` | extends both of the above |
+| `interfaces/asset-list/IAssetListRegistry` | `interface` | extends both of the above, declares `MarketInfo` |
 
 `AssetListBase` sits between `CometMainInterface` and Comet, so `getAssetInfo`, `getAssetInfoByAddress`, `numAssets`, `assetList`, `baseToken`, `baseTokenPriceFeed`, `baseScale`, `decimals` and `getPrice` are all satisfied there rather than in the market contract.
 
@@ -184,7 +186,7 @@ Declarations, in order:
 
 **Governance.** Changing a collateral was a redeploy of the market implementation, the asset list and — because of the module's one-shot binding — the liquidation module. It is now one call to `AssetListRegistry.setAssetList`, made by the same timelock that owns the Configurator. Nothing is redeployed and nothing is upgraded.
 
-**Propagation.** Comet and the liquidation module read the same registry, so they cannot disagree about the list. Previously the module cached both the list address and `numAssets`; an appended collateral would have been invisible to liquidations. `numAssets` is now derived from the blob on every read, so there is nothing left to go stale.
+**Propagation.** Comet and the liquidation module read the same registry, so they cannot disagree about the list. Previously the module cached the list address, `numAssets` and `baseScale`; an appended collateral would have been invisible to liquidations. `numAssets` is now derived from the blob on every read and the base asset is read from the registry, so there is nothing left to go stale.
 
 **Modularity.** The list is a component with its own address, its own owner and its own interface, consumable by anything — the market, the module, the view helper, off-chain tooling — without any of them owning it.
 
@@ -192,7 +194,7 @@ Declarations, in order:
 
 **Scalability.** The 24-asset ceiling was structural: 48 immutables and 24 hand-written branches. It is now a single constant checked at write time, bounded only by the width of `UserBasic.assetsIn` (16 bits) plus `UserBasic._reserved` (8 bits). Adding assets is appending bytes to a blob.
 
-**Read cost inside a walk.** `getAssetInfoByAddress` was a `staticcall` per index; it is now one copy of the list and a memory scan. The liquidation module made three passes over the account's collaterals, one call each; it now fetches the pointer once per liquidation and decodes locally.
+**Read cost inside a walk.** `getAssetInfoByAddress` was a `staticcall` per index; it is now one copy of the list and a memory scan. The liquidation module made three passes over the account's collaterals, one call each; it now takes everything it needs in a single `getMarketInfo()` and decodes locally.
 
 **Bytecode.** The encoder and its validation left Comet's constructor for the registry, cutting Comet's initcode and, with it, the initcode `CometFactoryWithExtendedAssetList` embeds.
 
@@ -206,15 +208,15 @@ The registry is a market-level dependency, like the extension delegate and the l
 
 ### New market
 
-1. Deploy `AssetListRegistry(governor, assetConfigs)`. `governor` must be the timelock that owns the Configurator.
+1. Deploy `AssetListRegistry(governor, baseToken, baseTokenPriceFeed, assetConfigs)`. `governor` must be the timelock that owns the Configurator.
 2. Deploy the DEX adapter and the liquidation module.
 3. Deploy `CometExtAssetList`.
-4. Deploy the Comet implementation through `CometFactoryWithExtendedAssetList`, with `Configuration.assetListRegistry` set to the registry from step 1. The constructor binds the module to the registry via `setAssetList`.
+4. Deploy the Comet implementation through `CometFactoryWithExtendedAssetList`, with `Configuration.assetListRegistry` set to the registry from step 1. The constructor cross-checks `config.baseToken` against the registry and binds the module to it via `setAssetList`.
 5. Deploy the proxy, point it at the implementation, call `initializeStorage`.
 
 ### Existing market
 
-1. Deploy `AssetListRegistry` seeded with the market's **current** asset configs, **in the same order**. The index of an asset is the bit position of that asset in every account's `UserBasic.assetsIn`; a different order silently rebinds every borrower's collateral to a different token. This is the one step of the migration with no second chance.
+1. Deploy `AssetListRegistry` with the market's current base asset and its **current** asset configs, **in the same order**. The index of an asset is the bit position of that asset in every account's `UserBasic.assetsIn`; a different order silently rebinds every borrower's collateral to a different token. This is the one step of the migration with no second chance.
 2. Deploy a new Comet implementation with `Configuration.assetListRegistry` pointing at it.
 3. Upgrade the proxy.
 
@@ -237,9 +239,17 @@ What may not change: the asset address at an index, and the number of assets may
 
 The update deploys a new data contract, moves the pointer and emits `AssetListUpdated(oldPointer, newPointer, numAssets)`. From the next call onward, Comet, the liquidation module and the view helper all read the new list. Nothing else is touched.
 
+### Replacing the base price feed
+
+```solidity
+registry.setBaseTokenPriceFeed(newFeed);
+```
+
+Also governor-only, also effective immediately for Comet and the module. The new feed must report 8 decimals. This is the one piece of base-asset configuration that can change; the token itself and its scale are immutables, because every position in the market is denominated in them.
+
 Two things to keep in mind when using it:
 
-- Lowering a borrow collateral factor can make existing positions immediately liquidatable. This was equally true of the old redeploy path, but a single call makes it a routine operation — treat it as a risk parameter change, not a config edit.
+- Lowering a borrow collateral factor can make existing positions immediately liquidatable. This was equally true of the old redeploy path, but a single call makes it a routine operation — treat it as a risk parameter change, not a config edit. Replacing the base price feed is the same category, only sharper: a wrong base price liquidates the whole market.
 - Appending a collateral does not create a DEX route for it. The adapter is configured separately.
 
 ---
@@ -259,7 +269,36 @@ for (uint8 i; i < n; ++i) {
 }
 ```
 
-This is what `Comet._getCollaterizedLiquidity` and `SeizureCalculations._computeSeizurePlan` do. The rule is: **fetch the pointer once per operation, never once per asset.** `_getLiquidity` takes the pointer as a parameter for exactly this reason.
+This is what `Comet._getCollaterizedLiquidity` does. The rule is: **fetch the pointer once per operation, never once per asset.** `_getLiquidity` takes the pointer as a parameter for exactly this reason.
+
+Consumers that also need the base asset should take everything in one call instead:
+
+```solidity
+IAssetListRegistry.MarketInfo memory market = assetList.getMarketInfo();
+// market.assetsPointer, market.numAssets, market.baseScale, market.basePrice
+```
+
+`getMarketInfo()` is what `_computeSeizurePlan`, `isLiquidatable` and `_dexLiquidate` use. It replaces four separate reads — pointer, length, base scale, base price — with one, measured at 3,538 gas against 5,362.
+
+### Pricing collateral
+
+Which collateral factor decides whether an asset is worth pricing is not one rule — it depends on what the caller is doing. A **soft de-listed** asset (`borrowCF == 0`, `liquidateCF > 0`) has no borrowing power but still counts toward the liquidation threshold while it winds down. Getting that backwards makes the protocol seize collateral it has just declared worthless.
+
+That rule lives in the decoder, gated by a mode, instead of being restated at each call site. Since both walks already inherit the decoder, it costs no extra call:
+
+```solidity
+AssetInfo memory asset = _readAsset(pointer, i, PriceMode.Borrow);   // or .Liquidation
+if (asset.price == 0) continue;                                      // does not count here
+```
+
+- `AssetInfo.price` is filled only by this read. The plain `_readAsset(pointer, i)` and the registry's public getters leave it at zero rather than paying for an oracle call, so a zero there is never a market price.
+- A **zero** price means the asset was deliberately not priced: the mode's factor is zero. The caller skips it without repeating the factor test.
+- A feed that returns a non-positive answer **reverts**. Zero never stands in for a broken oracle, so a dead feed can never silently drop a live position out of the liquidity sum and make the borrower liquidatable.
+- An asset with a zero factor never reaches an oracle at all, so a dead feed on an asset nobody counts cannot paralyse solvency checks — the property the old per-call-site skips existed to provide.
+
+`Comet._getCollaterizedLiquidity` uses `PriceMode.Borrow`; `SeizureCalculations._getLiquidity` picks the mode from its `liquidation` flag and reuses the first pass's prices on the second.
+
+⚠️ `getMarketInfo()` reads the base price feed, so it reverts if that feed is broken. That is correct for the liquidation paths, which cannot proceed without a base price anyway, but it means anything that only needs the collateral list must use the individual getters rather than this one.
 
 ### External consumers
 
@@ -283,6 +322,9 @@ Call the registry directly — `getAssetInfo(uint8)`, `getAssetInfos()`, `getAss
 | Only the governor may write | The list controls collateral factors on a live market | `Unauthorized()` |
 | Factors stay ordered: `BCF < LCF < LF ≤ 1e18` | Borrow power must never exceed liquidation coverage | `BorrowCFTooLarge()`, `LiquidateCFTooLarge()`, `LiqPenaltyTooHigh()`, re-checked after descaling |
 | Price feed has 8 decimals, token decimals match config | Prices and scales are assumed, not read, at use time | `BadDecimals()` |
+| The base price feed has 8 decimals and is non-zero | Prices are assumed, not checked, at use time | `BadDecimals()`, `ZeroAddress()` |
+| The base token and its scale never change | Every position in the market is denominated in them | Immutables on the registry |
+| A zero price means "skipped", never "broken feed" | A zero standing in for a failed oracle would drop live collateral out of the liquidity sum | `BadPrice()` inside `_getPrice` |
 | The blob is not executable | It is deployed code | Leading `STOP` byte |
 
 De-listing is deliberately **not** deletion. An asset stays at its index forever; setting its factors to zero removes its borrowing power and, at `liquidationFactor = 0`, makes it non-seizable, without disturbing anyone's `assetsIn`.
@@ -297,9 +339,11 @@ Foundry profile (`via_ir`, `optimizer_runs = 1`), 24 collateral assets.
 
 | Operation | Before | After |
 |---|---|---|
-| `getAssetInfoByAddress`, worst case | ~96,700 (24 staticcalls) | **10,416** |
-| `getAssetInfo(i)` | ~9,300 | **7,288** |
-| `setAssetList`, 24 assets | n/a — required a redeploy | **452,479** |
+| `getAssetInfoByAddress`, worst case | ~96,700 (24 staticcalls) | **10,493** |
+| `getAssetInfo(i)` | ~9,300 | **7,398** |
+| Pointer + length + base scale + base price | 5,362 (four reads) | **3,538** (`getMarketInfo()`) |
+| `isBorrowCollateralized`, 3 of 24 collaterals held | — | **30,956** |
+| `setAssetList`, 24 assets | n/a — required a redeploy | **449,595** |
 
 Asset-data calls per liquidation dropped from `3 × (collaterals held by the account)` to **one**.
 
@@ -307,12 +351,12 @@ Asset-data calls per liquidation dropped from `3 × (collaterals held by the acc
 
 | Contract | Runtime | Initcode |
 |---|---|---|
-| `AssetListRegistry` | 3,411 | 5,223 |
+| `AssetListRegistry` | 4,326 | 6,639 |
 | Data contract, 24 assets | 1,537 | — |
-| `CometWithExtendedAssetList` | 21,298 | 24,189 |
-| `LiquidationModule` | 12,283 | 13,661 |
+| `CometWithExtendedAssetList` | 21,655 | 24,593 |
+| `LiquidationModule` | 12,743 | 14,121 |
 
-Comet's runtime grew by 259 bytes against the pre-change baseline while its initcode fell by 118, which moved `CometFactoryWithExtendedAssetList` from −1,033 to −947 bytes of EIP-170 margin.
+Comet's runtime grew by 616 bytes against the pre-change baseline of 21,039, leaving 2,921 bytes of EIP-170 margin, and `CometFactoryWithExtendedAssetList` sits at −1,351 (it was already −1,033 before any of this). See [Known Follow-ups](#12-known-follow-ups).
 
 **Trade-off.** A single asset read costs roughly 1,400 gas more than it would with the list compiled into Comet's own bytecode: that is the `staticcall` to the registry. It is paid once per operation, not once per asset, and it is what buys the stable address.
 
@@ -324,5 +368,5 @@ Comet's runtime grew by 259 bytes against the pre-change baseline while its init
 2. **No governor-gated re-bind on the module**, which is what forces a new module when migrating an existing market (see [Deployment](#7-deployment)).
 3. **The Configurator still owns `assetConfigs`.** Its asset setters write to a struct nobody reads any more; they must be re-pointed at the registry, or the market has two sources of truth again.
 4. **DEX adapter routes are bound once** by asset count, so an appended collateral has no route until the adapter is reconfigured.
-5. **`CometFactoryWithExtendedAssetList` still exceeds EIP-170** by 947 bytes. Pre-existing; the initcode reduction helped but did not close it.
-6. **`Configuration` gained a field** (`assetListRegistry`), and the registry must now be deployed before Comet — deployment scripts and the Hardhat suite need updating.
+5. **`CometFactoryWithExtendedAssetList` still exceeds EIP-170** by 1,351 bytes, and Comet itself is down to 2,921 bytes of margin. The factory was already over the limit (−1,033) before this work; this work widened the gap. Moving the external-only pause and deactivation getters into `CometExt`, which has ~15 KB of headroom and is already reached through Comet's fallback, measured at 689 bytes recovered and is the obvious first cut.
+6. **`Configuration` gained a field** (`assetListRegistry`) and its `baseTokenPriceFeed` is no longer read by Comet — the registry is authoritative. Deployment scripts and the Hardhat suite need updating.

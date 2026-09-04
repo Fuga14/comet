@@ -47,6 +47,16 @@ interface ICometData {
         uint32 _reserved;
     }
 
+    /**
+     * @notice Which collateral factor gates the price lookup for an asset.
+     * @dev Borrow      - an asset with borrowCollateralFactor == 0 has no borrowing power.
+     *      Liquidation - an asset with liquidateCollateralFactor == 0 does not count toward the
+     *                    liquidation threshold. These are different sets: a soft de-listed asset
+     *                    (borrowCF == 0, liquidateCF > 0) is skipped for Borrow and priced for
+     *                    Liquidation, which is what lets it wind down instead of vanishing.
+     */
+    enum PriceMode { Borrow, Liquidation }
+
     struct AssetInfo {
         uint8 offset;
         address asset;
@@ -56,5 +66,12 @@ interface ICometData {
         uint64 liquidateCollateralFactor;
         uint64 liquidationFactor;
         uint128 supplyCap;
+        /**
+         * @notice The asset's current price, or zero if it was not worth pricing.
+         * @dev Populated only by the mode-aware read. Plain reads that do not need a price leave it
+         *      at zero rather than paying for an oracle call, so never treat a zero here as a market
+         *      price - it means either "not priced" or "does not count for this mode".
+         */
+        uint256 price;
     }
 }

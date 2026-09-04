@@ -5,6 +5,7 @@ import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.s
 
 import { ILiquidationModule } from "../interfaces/liquidation-module/ILiquidationModule.sol";
 import { ICoreDexAdapter } from "../interfaces/dex-adapters/ICoreDexAdapter.sol";
+import { IAssetListRegistry } from "../interfaces/asset-list/IAssetListRegistry.sol";
 
 import { CoreLiquidationModule, ICometData, ICometLiquidationInterface } from "./CoreLiquidationModule.sol";
 
@@ -131,7 +132,7 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
 
         uint256 baseBefore = baseToken.balanceOf(address(this));
         uint256 unswappedSeizedValue;
-        uint256 basePrice = getPrice(assetList.baseTokenPriceFeed());
+        IAssetListRegistry.MarketInfo memory market = assetList.getMarketInfo();
 
         for (uint8 i; i < plan.length; ++i) {
             if (plan[i].seizedAmount == 0) continue;
@@ -164,7 +165,7 @@ contract LiquidationModule is ILiquidationModule, CoreLiquidationModule {
 
         uint256 baseReceived = baseToken.balanceOf(address(this)) - baseBefore;
         // Convert the swept collateral's value to base.
-        uint256 unswappedBaseAmount = divPrice(unswappedSeizedValue, basePrice, baseScale());
+        uint256 unswappedBaseAmount = divPrice(unswappedSeizedValue, market.basePrice, market.baseScale);
         uint256 baseRequired = basePaidOut > unswappedBaseAmount ? basePaidOut - unswappedBaseAmount : 0;
 
         /// baseReceived: actually received amount of base asset after all swaps and after slippage checks

@@ -135,6 +135,23 @@ contract AssetListRegistry is AssetListDecoder, IAssetListRegistry {
     }
 
     /**
+     * @notice Everything a collateral walk needs from the registry, in one call
+     * @dev Consumers that iterate the asset list — the collateralization check, the seizure plan —
+     *      should call this once per operation instead of reading the pointer, the scale and the base
+     *      price separately. Note that this reads the base price feed, so it reverts if that feed is
+     *      broken; callers that do not need the base price should use the individual getters.
+     */
+    function getMarketInfo() external override view returns (MarketInfo memory) {
+        address pointer = assetsPointer;
+        return MarketInfo({
+            assetsPointer: pointer,
+            numAssets: _numAssets(pointer),
+            baseScale: baseScale,
+            basePrice: _getPrice(baseTokenPriceFeed)
+        });
+    }
+
+    /**
      * @notice The number of assets currently listed
      */
     function numAssets() external override view returns (uint8) {

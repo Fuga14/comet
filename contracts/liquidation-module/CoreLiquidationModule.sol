@@ -155,13 +155,15 @@ abstract contract CoreLiquidationModule is ICoreLiquidationModule, LiquidationAc
 
         if (accountUser.principal >= 0) return false;
 
+        IAssetListRegistry.MarketInfo memory market = assetList.getMarketInfo();
+
         int256 debt = signedMulPrice(
             comet.presentValue(accountUser.principal),
-            getPrice(assetList.baseTokenPriceFeed()),
-            assetList.baseScale()
+            market.basePrice,
+            market.baseScale
         );
 
-        (uint256 liquidity, ) = _getLiquidity(accountUser, account, true, new uint256[](0), _assetsPointer());
+        (uint256 liquidity, ) = _getLiquidity(accountUser, account, true, new uint256[](0), market.assetsPointer);
         return debt + int256(liquidity) < 0;
     }
 

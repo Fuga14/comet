@@ -355,13 +355,15 @@ contract CometWithExtendedAssetList is AssetListBase {
 
         if (principal >= 0) return true;
 
+        IAssetListRegistry.MarketInfo memory market = IAssetListRegistry(assetListRegistry).getMarketInfo();
+
         int256 debt = signedMulPrice(
             presentValue(principal),
-            getPrice(baseTokenPriceFeed()),
-            uint64(baseScale)
+            market.basePrice,
+            market.baseScale
         );
 
-        return (debt + int256( _getCollaterizedLiquidity(account)) >= 0);
+        return (debt + int256(_getCollaterizedLiquidity(account, market.assetsPointer)) >= 0);
     }
 
     /**
@@ -1304,21 +1306,22 @@ contract CometWithExtendedAssetList is AssetListBase {
     /**
     * @notice The internal method which abstracts the account's collateral value calculation
     * @param account The address of the account
+    * @param pointer The data contract holding the packed asset list, fetched once by the caller
     * @return liquidity collateral-factor-weighted sum of collateral USD value for the account
     */
-    function _getCollaterizedLiquidity(address account) internal view returns (uint256 liquidity) {
+    function _getCollaterizedLiquidity(address account, address pointer) internal view returns (uint256 liquidity) {
         uint16 assetsIn = userBasic[account].assetsIn;
         uint8 _reserved = userBasic[account]._reserved;
         uint256 newAmount;
         AssetInfo memory asset;
 
-        // One call to the registry for the whole check, then every asset is decoded locally.
-        address pointer = _assetsPointer();
         uint8 numAssets_ = _numAssets(pointer);
 
         for (uint8 i; i < numAssets_; ++i) {
             if (isInAsset(assetsIn, i, _reserved)) {
-                asset = _readAsset(pointer, i);
+                // The asset list only reaches an oracle for assets that still carry borrowing power,
+                // so a broken feed on a zero-factor asset cannot paralyse borrows and transfers.
+                asset = _readAsset(pointer, i, PriceMode.Borrow);
                 
                 // Block ALL borrow-side actions when the borrower still holds deactivated collateral.
                 // This revert is intentionally broad: it prevents borrowing, withdrawing other
@@ -1331,16 +1334,13 @@ contract CometWithExtendedAssetList is AssetListBase {
                 // under-collateralized, they are stuck and must wait for liquidation.
                 if (isCollateralDeactivated(asset.offset)) revert TokenIsDeactivated(asset.asset);
 
-                // Mechanism to skip assets with no borrowing power. It avoids getPrice() call price feed,
-                // so in case if excluded asset's oracle reverts (e.g. stale, broken, decommissioned),
-                // it won't block the entire collateralization check, and won't paralyze borrows and transfers.
-                if (asset.borrowCollateralFactor == 0) { 
-                    continue; 
-                }
+                // Zero means the asset was not worth pricing: it has no borrowing power, so it
+                // contributes nothing to the sum.
+                if (asset.price == 0) continue;
 
                 newAmount = mulPrice(
                     userCollateral[account][asset.asset].balance,
-                    getPrice(asset.priceFeed),
+                    asset.price,
                     asset.scale
                 );
                 

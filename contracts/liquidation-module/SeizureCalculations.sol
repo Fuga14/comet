@@ -66,25 +66,22 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
     {
         if (accountUser.principal > 0) revert NotLiquidatable();
 
-        // One call to the registry for the whole plan; every asset below is decoded locally.
-        address pointer = _assetsPointer();
-        uint8 numAssets_ = _numAssets(pointer);
-        uint64 baseScale_ = assetList.baseScale();
+        // One call to the registry for the whole plan: list pointer, length, base scale and base
+        // price. Every asset below is decoded locally from market.assetsPointer.
+        IAssetListRegistry.MarketInfo memory market = assetList.getMarketInfo();
 
         // replicate isLiquidatable() and cache collateral prices for this function execution
         // liquidity represents value of all collateral's weighted by LCF
-        (uint256 liquidity, uint256[] memory collateralPrices) = _getLiquidity(accountUser, account, true, new uint256[](0), pointer);
-        // cache base asset price
-        uint256 basePrice = getPrice(assetList.baseTokenPriceFeed());
+        (uint256 liquidity, uint256[] memory collateralPrices) = _getLiquidity(accountUser, account, true, new uint256[](0), market.assetsPointer);
 
-        uint256 debtRemainingValue = mulPrice(uint256(-presentValueBase), basePrice, baseScale_);
+        uint256 debtRemainingValue = mulPrice(uint256(-presentValueBase), market.basePrice, market.baseScale);
         if (debtRemainingValue <= liquidity) revert NotLiquidatable();
 
         // Account's value of all collaterals weighted by BCF - using cached prices
-        (uint256 totalCollateralizedValue, ) = _getLiquidity(accountUser, account, false, collateralPrices, pointer);
-        uint256 minDebtValue = mulPrice(comet.baseBorrowMin(), basePrice, baseScale_);
+        (uint256 totalCollateralizedValue, ) = _getLiquidity(accountUser, account, false, collateralPrices, market.assetsPointer);
+        uint256 minDebtValue = mulPrice(comet.baseBorrowMin(), market.basePrice, market.baseScale);
 
-        ICoreLiquidationModule.Seizure[] memory seizures = new ICoreLiquidationModule.Seizure[](numAssets_);
+        ICoreLiquidationModule.Seizure[] memory seizures = new ICoreLiquidationModule.Seizure[](market.numAssets);
         uint256 seizuresCount;
 
         ICometData.AssetInfo memory collateralInfo;
@@ -94,11 +91,11 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
         uint256 seizedAmount;
         uint256 seizedValue;
 
-        for (uint8 i; i < numAssets_; ++i) {
+        for (uint8 i; i < market.numAssets; ++i) {
             if (debtRemainingValue == 0) break;
             if (!isInAsset(accountUser.assetsIn, i, accountUser._reserved)) continue;
 
-            collateralInfo = _readAsset(pointer, i);
+            collateralInfo = _readAsset(market.assetsPointer, i);
 
             // Skip non-liquidatable assets - we must not seize collaterals with LF = 0:
             // 1. The collateral remains with the borrower: non-liquidatable assets should
@@ -174,7 +171,7 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
 
         int256 oldBalance = presentValueBase;
         // After the liquidation user can either have debt closed (balance == 0) or "healthy" debt (negative balance)
-        int256 newBalance = -signed256(divPrice(debtRemainingValue, basePrice, baseScale_));
+        int256 newBalance = -signed256(divPrice(debtRemainingValue, market.basePrice, market.baseScale));
 
         // If balance is negative but not "healthy" - bad debt occurred. (no asset brought HF to targetHF)
         // Zero out any residual shortfall as bad debt absorbed by the protocol.
@@ -186,7 +183,7 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
         ICoreLiquidationModule.Seizure[] memory plan = new ICoreLiquidationModule.Seizure[](seizuresCount);
         for (uint256 j; j < seizuresCount; ++j) plan[j] = seizures[j];
 
-        return (plan, newBalance, basePaidOut, mulPrice(basePaidOut, basePrice, baseScale_));
+        return (plan, newBalance, basePaidOut, mulPrice(basePaidOut, market.basePrice, market.baseScale));
     }
 
     /**
@@ -195,9 +192,7 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
      * @return price, scaled by `PRICE_SCALE`
      */
     function getPrice(address priceFeed) public view returns (uint256) {
-        (, int256 price, , , ) = IPriceFeed(priceFeed).latestRoundData();
-        if (price <= 0) revert BadPrice();
-        return uint256(price);
+        return _getPrice(priceFeed);
     }
 
     /**
@@ -206,6 +201,9 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
     * @param accountAddress The address of the account
     * @param liquidation Whether to use liquidation factors or borrow factors in the calculation
     * @param fetchedCollateralPrices Optional array of collateral prices to use instead of fetching them from the price feeds
+    * @dev Note: Intentionally skips the isCollateralDeactivated() check. This method is for liquidation
+    *      only, so it only needs the collateralized value; a borrower must still be able to have
+    *      deactivated collateral liquidated.
     * @param pointer The data contract holding the packed asset list, fetched once by the caller
     * @return liquidity collateral-factor-weighted sum of collateral USD value for the account
     * @return collateralPrices array of cached collaterals prices
@@ -218,35 +216,27 @@ abstract contract SeizureCalculations is CometMath, AssetListDecoder, ICoreLiqui
         ICometData.AssetInfo memory asset;
 
         uint8 numAssets_ = _numAssets(pointer);
-        fetchedCollateralPrices.length == 0 ? collateralPrices = new uint256[](numAssets_) : collateralPrices = fetchedCollateralPrices;
+        bool cached = fetchedCollateralPrices.length != 0;
+        collateralPrices = cached ? fetchedCollateralPrices : new uint256[](numAssets_);
+
         for (uint8 i; i < numAssets_; ++i) {
             if (isInAsset(assetsIn, i, _reserved)) {
-                asset = _readAsset(pointer, i);
+                // The asset list prices the asset and reports zero for anything that does not count
+                // in this mode, so nothing here has to re-test the collateral factors. Prices carried
+                // over from an earlier pass are reused rather than re-fetched.
+                asset = cached
+                    ? _readAsset(pointer, i)
+                    : _readAsset(pointer, i, liquidation ? ICometData.PriceMode.Liquidation : ICometData.PriceMode.Borrow);
 
-                if (liquidation) {
-                    // Skip assets that do not count toward the liquidation threshold. It avoids getPrice() call for price feed
-                    // so in case if excluded asset's oracle reverts (e.g. stale, broken, decommissioned),
-                    // it won't block the entire liquidation check, and won't paralyze liquidations of accounts which hold it.
-                    if (asset.liquidateCollateralFactor == 0) continue;
-                } else {
-                    // Note: Intentionally skip isCollateralDeactivated() check: this method is for liquidation only, so we
-                    // only need the collaterized value. The user should still be able to liquidate the deactivated asset
-
-                    // Mechanism to skip assets with no borrowing power. It avoids getPrice() call price feed,
-                    // so in case if excluded asset's oracle reverts (e.g. stale, broken, decommissioned),
-                    // it won't block the entire collateralization check, and won't paralyze borrows and transfers.
-                    if (asset.borrowCollateralFactor == 0) {
-                        continue;
-                    }
-                }
-
-                if (fetchedCollateralPrices.length == 0) collateralPrices[i] = getPrice(asset.priceFeed);
+                uint256 price = cached ? collateralPrices[i] : asset.price;
+                if (price == 0) continue;
+                collateralPrices[i] = price;
 
                 collateralBalance = comet.userCollateral(accountAddress, asset.asset).balance;
 
                 newAmount = mulPrice(
                     collateralBalance,
-                    collateralPrices[i],
+                    price,
                     asset.scale
                 );
                 liquidity += mulFactor(

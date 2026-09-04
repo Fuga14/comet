@@ -2,6 +2,7 @@
 pragma solidity 0.8.15;
 
 import "../CometMainInterface.sol";
+import "../IPriceFeed.sol";
 import "../interfaces/ICometData.sol";
 
 /**
@@ -34,10 +35,42 @@ abstract contract AssetListDecoder {
     uint64 internal constant ASSET_FACTOR_SCALE = 1e18;
 
     /**
+     * @dev The current price from a feed, scaled by PRICE_SCALE
+     *      The single definition of how this protocol prices an asset: Comet, the liquidation module
+     *      and the registry all reach it through inheritance. A non-positive answer reverts rather
+     *      than returning zero, so a broken feed can never be mistaken for a deliberate skip.
+     */
+    function _getPrice(address priceFeed) internal view returns (uint256) {
+        (, int256 price, , , ) = IPriceFeed(priceFeed).latestRoundData();
+        if (price <= 0) revert CometMainInterface.BadPrice();
+        return uint256(price);
+    }
+
+    /**
      * @dev The number of assets held by the blob, derived from its code size
      */
     function _numAssets(address pointer) internal view returns (uint8) {
         return uint8((pointer.code.length - DATA_OFFSET) / ASSET_SIZE);
+    }
+
+    /**
+     * @dev Read the i-th asset out of the blob and price it according to `mode`
+     *
+     *      This is the single definition of "which collateral factor decides whether an asset is
+     *      worth pricing". A zero price means the asset does not count for this mode, so callers skip
+     *      it without repeating the factor test. A feed that returns a non-positive answer reverts
+     *      inside _getPrice, so a zero can never stand in for a broken oracle: a dead feed on an
+     *      asset that counts fails the whole check rather than silently dropping the collateral out
+     *      of the sum, and a dead feed on an asset that does not count is never touched at all.
+     */
+    function _readAsset(address pointer, uint8 i, ICometData.PriceMode mode) internal view returns (ICometData.AssetInfo memory asset) {
+        asset = _readAsset(pointer, i);
+
+        uint64 factor = mode == ICometData.PriceMode.Liquidation
+            ? asset.liquidateCollateralFactor
+            : asset.borrowCollateralFactor;
+
+        if (factor != 0) asset.price = _getPrice(asset.priceFeed);
     }
 
     /**
@@ -139,6 +172,7 @@ abstract contract AssetListDecoder {
         uint128 supplyCap = uint128(((word_b >> 168) & type(uint64).max) * scale);
 
         return ICometData.AssetInfo({
+            price: 0,
             offset: i,
             asset: asset,
             priceFeed: priceFeed,

@@ -13,6 +13,23 @@ import { IAssetListRegistryEvents } from "./IAssetListRegistryEvents.sol";
  * @author Compound
  */
 interface IAssetListRegistry is IAssetListRegistryErrors, IAssetListRegistryEvents {
+    /**
+     * @notice Everything a collateral walk needs from the registry, in one call.
+     * @param assetsPointer The data contract holding the packed asset list.
+     * @param numAssets The number of assets in that list.
+     * @param baseScale The scale of the base token.
+     * @param basePrice The current base token price, scaled by PRICE_SCALE.
+     */
+    struct MarketInfo {
+        address assetsPointer;
+        uint8 numAssets;
+        uint64 baseScale;
+        uint256 basePrice;
+    }
+
+    /// @notice Batched read for consumers that walk the asset list; fetches the base price too.
+    function getMarketInfo() external view returns (MarketInfo memory);
+
     /// @notice The account allowed to update the list.
     function governor() external view returns (address);
 
